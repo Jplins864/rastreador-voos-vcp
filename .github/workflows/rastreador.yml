@@ -1,0 +1,70 @@
+name: Rastreador de Voos
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'O que rodar agora?'
+        required: true
+        default: 'check_e_resumo'
+        type: choice
+        options:
+          - check_e_resumo
+          - check
+          - daily
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rastreador-voos
+  cancel-in-progress: false
+
+jobs:
+  executar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar arquivos do repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar bibliotecas
+        run: pip install fast-flights requests
+
+      - name: Rodar rastreador
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.modo }}" = "check_e_resumo" ]; then
+              python tracker_voos.py --check --daily
+            elif [ "${{ inputs.modo }}" = "check" ]; then
+              python tracker_voos.py --check
+            else
+              python tracker_voos.py --daily
+            fi
+          elif [ "${{ github.event.schedule }}" = "0 12 * * *" ]; then
+            python tracker_voos.py --daily
+          else
+            python tracker_voos.py --check
+          fi
+
+      - name: Salvar histórico de preços no repositório
+        run: |
+          git config user.name "Rastreador Voos Bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -f voos_mao_vcp.db ]; then
+            git add voos_mao_vcp.db
+            if ! git diff --staged --quiet; then
+              git commit -m "Atualiza historico de precos"
+              git pull --rebase
+              git push
+            fi
+          fi
