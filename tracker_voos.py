@@ -1,4 +1,5 @@
 import argparse
+import base64
 import os
 import random
 import re
@@ -6,7 +7,6 @@ import sqlite3
 import statistics
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote_plus
 import requests
 from playwright.sync_api import sync_playwright
 
@@ -50,9 +50,47 @@ def init_db():
         """)
 
 
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _field_varint(field_num: int, value: int) -> bytes:
+    return _varint((field_num << 3) | 0) + _varint(value)
+
+
+def _field_bytes(field_num: int, data: bytes) -> bytes:
+    return _varint((field_num << 3) | 2) + _varint(len(data)) + data
+
+
+def _encode_airport(iata: str) -> bytes:
+    return _field_varint(1, 1) + _field_bytes(2, iata.encode("utf-8"))
+
+
+def _encode_leg(date_str: str, origin: str, destination: str) -> bytes:
+    return (
+        _field_bytes(2, date_str.encode("utf-8"))
+        + _field_bytes(13, _encode_airport(origin))
+        + _field_bytes(14, _encode_airport(destination))
+    )
+
+
 def build_google_flights_url(dep_date: str, ret_date: str) -> str:
-    q = f"Flights to {DESTINATION} from {ORIGIN} on {dep_date} through {ret_date}"
-    return f"https://www.google.com/travel/flights?q={quote_plus(q)}&curr=BRL&hl=pt-BR&gl=BR"
+    payload = (
+        _field_varint(1, 28)
+        + _field_varint(2, 2)
+        + _field_bytes(3, _encode_leg(dep_date, ORIGIN, DESTINATION))
+        + _field_bytes(3, _encode_leg(ret_date, DESTINATION, ORIGIN))
+        + _field_varint(8, 1)   # 1 adulto
+        + _field_varint(9, 1)   # Econômica
+        + _field_varint(14, 1)  # Ida e volta
+    )
+    tfs = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return f"https://www.google.com/travel/flights/search?tfs={tfs}&curr=BRL&hl=pt-BR&gl=BR"
 
 
 def extract_price_from_text(text: str) -> float | None:
@@ -120,9 +158,10 @@ def fetch_pair_prices(page, dep_date: str, ret_date: str):
         page.wait_for_function(
             r"""() => {
                 const t = document.body ? document.body.innerText : '';
-                return /(R\$|BRL)\s*[\d\.,]+/.test(t);
+                const m = t.match(/(R\$|BRL)\s*[\d\.,]+/g);
+                return m && m.length >= 2;
             }""",
-            timeout=15000,
+            timeout=20000,
         )
     except Exception:
         pass
@@ -130,10 +169,15 @@ def fetch_pair_prices(page, dep_date: str, ret_date: str):
     page.wait_for_timeout(3000)
 
     raw_cards = page.evaluate(r"""() => {
-        const items = Array.from(document.querySelectorAll('li'));
+        let items = Array.from(document.querySelectorAll('li.pIav2d'));
+        if (items.length === 0) {
+            items = Array.from(document.querySelectorAll('li')).filter(li => {
+                const text = (li.innerText || '').trim();
+                return text.length > 20 && text.length < 600;
+            });
+        }
         const results = [];
         for (const li of items) {
-            if (li.querySelector('li')) continue;
             const text = (li.innerText || '').trim();
             const aria = (li.getAttribute('aria-label') || '').trim();
             const combined = text + '\n' + aria;
@@ -179,7 +223,7 @@ def fetch_pair_prices(page, dep_date: str, ret_date: str):
     if not parsed:
         title = page.title()
         snippet = (page.inner_text("body") or "")[:250].replace("\n", " ")
-        print(f"[DEBUG] Sem precos em {dep_date}->{ret_date} | Titulo: {title} | Trecho: {snippet}")
+        print(f"[DEBUG] Sem precos em {dep_date}->{ret_date} | URL: {page.url[:90]} | Titulo: {title} | Trecho: {snippet}")
         return None
 
     parsed.sort(key=lambda x: x[0])
