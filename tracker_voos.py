@@ -1,14 +1,18 @@
 import argparse
 import base64
+import html as html_lib
+import json
 import os
 import random
 import re
 import sqlite3
 import statistics
 import time
+import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+
 import requests
-from playwright.sync_api import sync_playwright
 
 # ================= CONFIGURAÇÕES =================
 ORIGIN = "MAO"
@@ -17,15 +21,60 @@ DEPARTURE_DATES = ["2027-02-14", "2027-02-15", "2027-02-16"]
 RETURN_DATES = ["2027-02-17", "2027-02-18"]
 
 # Gatilhos de alerta instantâneo
-TARGET_PRICE_BRL = 1450.0      # Alerta imediato se baixar deste valor
-DROP_THRESHOLD_PCT = 12.0      # Ou se cair 12% ou mais abaixo da média de 7 dias
-COOLDOWN_HOURS = 6             # Evita repetir o mesmo alerta por 6 horas
-MIN_FURTHER_DROP_BRL = 50.0    # Reenvia antes das 6h se cair mais R$ 50
+TARGET_PRICE_BRL = 1450.0          # Alerta imediato se menor preço geral baixar deste valor
+TARGET_DIRECT_PRICE_BRL = 1550.0   # Alerta imediato se voo direto (ida e volta) baixar deste valor
+DROP_THRESHOLD_PCT = 12.0          # Ou se cair 12% ou mais abaixo da média móvel de 7 dias
+COOLDOWN_HOURS = 6                 # Evita repetir o mesmo alerta por 6 horas
+MIN_FURTHER_DROP_BRL = 50.0        # Reenvia antes das 6h se cair mais R$ 50
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 DB_PATH = "voos_mao_vcp.db"
-KNOWN_AIRLINES = ["Azul", "LATAM", "GOL", "Avianca", "Copa", "Voepass"]
+KNOWN_AIRLINES = ["Azul", "LATAM", "GOL", "Gol", "Avianca", "Copa", "COPA", "Voepass"]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+# Cookie SOCS padrão de consentimento do Google para evitar redirecionamento em runners EUA/UE
+GOOGLE_SOCS_COOKIE = "CAESHAgBEhJnd3NfMjAyMzEwMTUtMF9SQzIaAnB0IAEaBgiA_LWoBg"
 # =================================================
+
+
+@dataclass
+class FlightOption:
+    price: float
+    airline: str
+    is_direct: bool
+    stops: int
+    duration_min: int | None = None
+    flight_code: str | None = None
+
+
+@dataclass
+class PairQuote:
+    dep_date: str
+    ret_date: str
+    min_price: float
+    avg_top5_price: float
+    best_airline: str
+    min_direct_price: float | None
+    direct_airline: str | None
+    url: str
+    direct_url: str
+    source: str
+
+
+def fmt_brl(value: float | None) -> str:
+    if value is None:
+        return "N/D"
+    formatted = f"{value:,.0f}".replace(",", ".")
+    return f"R$ {formatted}"
+
+
+def sanitize_header_ascii(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text)
+    return normalized.encode("ascii", "ignore").decode("ascii")
 
 
 def init_db():
@@ -38,9 +87,19 @@ def init_db():
                 ret_date TEXT NOT NULL,
                 min_price REAL NOT NULL,
                 avg_price REAL NOT NULL,
-                best_airline TEXT
+                best_airline TEXT,
+                min_direct_price REAL,
+                direct_airline TEXT
             )
         """)
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(price_history)").fetchall()
+        }
+        if "min_direct_price" not in existing_cols:
+            conn.execute("ALTER TABLE price_history ADD COLUMN min_direct_price REAL")
+        if "direct_airline" not in existing_cols:
+            conn.execute("ALTER TABLE price_history ADD COLUMN direct_airline TEXT")
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS alerts_sent (
                 pair_key TEXT PRIMARY KEY,
@@ -71,56 +130,456 @@ def _encode_airport(iata: str) -> bytes:
     return _field_varint(1, 1) + _field_bytes(2, iata.encode("utf-8"))
 
 
-def _encode_leg(date_str: str, origin: str, destination: str) -> bytes:
-    return (
-        _field_bytes(2, date_str.encode("utf-8"))
-        + _field_bytes(13, _encode_airport(origin))
-        + _field_bytes(14, _encode_airport(destination))
-    )
+def _encode_leg(
+    date_str: str,
+    origin: str,
+    destination: str,
+    max_stops: int | None = None,
+) -> bytes:
+    out = _field_bytes(2, date_str.encode("utf-8"))
+    if max_stops is not None:
+        # No Protobuf do Google Voos, field 5 = max_stops (0 = somente voos diretos / sem escalas)
+        out += _field_varint(5, max_stops)
+    out += _field_bytes(13, _encode_airport(origin))
+    out += _field_bytes(14, _encode_airport(destination))
+    return out
 
 
-def build_google_flights_url(dep_date: str, ret_date: str) -> str:
+def build_google_flights_url(
+    dep_date: str,
+    ret_date: str,
+    direct_only: bool = False,
+) -> str:
+    max_stops = 0 if direct_only else None
     payload = (
         _field_varint(1, 28)
         + _field_varint(2, 2)
-        + _field_bytes(3, _encode_leg(dep_date, ORIGIN, DESTINATION))
-        + _field_bytes(3, _encode_leg(ret_date, DESTINATION, ORIGIN))
-        + _field_varint(8, 1)   # 1 adulto
-        + _field_varint(9, 1)   # Econômica
-        + _field_varint(14, 1)  # Ida e volta
+        + _field_bytes(3, _encode_leg(dep_date, ORIGIN, DESTINATION, max_stops=max_stops))
+        + _field_bytes(3, _encode_leg(ret_date, DESTINATION, ORIGIN, max_stops=max_stops))
+        + _field_varint(8, 1)            # 1 passageiro adulto
+        + _field_varint(9, 1)            # Classe econômica
+        + _field_bytes(10, b"BRL")       # Moeda BRL no Protobuf
+        + _field_varint(19, 1)           # field 19 = 1 -> Ida e volta (ROUND_TRIP)
     )
     tfs = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-    return f"https://www.google.com/travel/flights/search?tfs={tfs}&curr=BRL&hl=pt-BR&gl=BR"
+    return f"https://www.google.com/travel/flights?tfs={tfs}&curr=BRL&hl=pt-BR&gl=BR"
+
+
+def normalize_airline_name(name: str) -> str:
+    upper = name.strip().upper()
+    if upper == "GOL":
+        return "GOL"
+    if upper == "LATAM":
+        return "LATAM"
+    if upper == "AZUL":
+        return "Azul"
+    if upper == "COPA":
+        return "Copa"
+    return name.strip() or "Companhia"
+
+
+def extract_ds1_from_html(raw_html: str) -> list | None:
+    """Extrai o array JSON do bloco AF_initDataCallback({key: 'ds:1', ..., data: [...]}) via raw_decode."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"AF_initDataCallback\(\s*\{", raw_html):
+        header_window = raw_html[match.start() : match.start() + 260]
+        if not re.search(r"key\s*:\s*['\"]ds:1['\"]", header_window):
+            continue
+        data_match = re.search(r"\bdata\s*:\s*", raw_html[match.start() : match.start() + 400])
+        if not data_match:
+            continue
+        json_start = match.start() + data_match.end()
+        try:
+            parsed, _ = decoder.raw_decode(raw_html, json_start)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def parse_flights_from_dataset(dataset: list) -> list[FlightOption]:
+    """Interpreta a estrutura oficial de voos (data[2][0] = melhores voos, data[3][0] = outros voos)."""
+    options: list[FlightOption] = []
+    if not isinstance(dataset, list):
+        return options
+
+    for group_idx in (2, 3):
+        if group_idx >= len(dataset):
+            continue
+        group = dataset[group_idx]
+        if not (isinstance(group, list) and group and isinstance(group[0], list)):
+            continue
+
+        for item in group[0]:
+            if not (isinstance(item, list) and len(item) >= 2):
+                continue
+            flight_info = item[0]
+            price_wrapper = item[1]
+            if not (isinstance(flight_info, list) and isinstance(price_wrapper, list) and price_wrapper):
+                continue
+
+            price_tuple = price_wrapper[0]
+            price_val = None
+            if isinstance(price_tuple, list) and len(price_tuple) >= 2 and isinstance(price_tuple[1], (int, float)):
+                price_val = float(price_tuple[1])
+            if not price_val or not (200 <= price_val <= 50000):
+                continue
+
+            raw_airlines = flight_info[1] if len(flight_info) > 1 and isinstance(flight_info[1], list) else []
+            airlines = [normalize_airline_name(str(a)) for a in raw_airlines if a]
+            airline_str = " / ".join(airlines) if airlines else normalize_airline_name(str(flight_info[0] or "Companhia"))
+
+            segments = flight_info[2] if len(flight_info) > 2 and isinstance(flight_info[2], list) else []
+            num_segments = len(segments) if segments else 1
+            stops = max(0, num_segments - 1)
+            is_direct = num_segments == 1
+
+            duration_min = (
+                int(flight_info[9])
+                if len(flight_info) > 9 and isinstance(flight_info[9], (int, float))
+                else None
+            )
+
+            flight_code = None
+            if segments and isinstance(segments[0], list) and len(segments[0]) > 22:
+                carrier_info = segments[0][22]
+                if isinstance(carrier_info, list) and len(carrier_info) >= 2:
+                    flight_code = f"{carrier_info[0]} {carrier_info[1]}"
+
+            options.append(
+                FlightOption(
+                    price=price_val,
+                    airline=airline_str,
+                    is_direct=is_direct,
+                    stops=stops,
+                    duration_min=duration_min,
+                    flight_code=flight_code,
+                )
+            )
+
+    return options
+
+
+def parse_flights_from_rpc_body(body_text: str) -> list[FlightOption]:
+    """Extrai voos da resposta XHR interna GetShoppingResults (formato batchexecute wrb.fr)."""
+    options: list[FlightOption] = []
+    cleaned = body_text.lstrip(")]}'\n\r ")
+    for line in cleaned.splitlines():
+        line = line.strip()
+        if not line.startswith("["):
+            continue
+        try:
+            outer = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(outer, list):
+            continue
+        for entry in outer:
+            if (
+                isinstance(entry, list)
+                and len(entry) >= 3
+                and entry[0] == "wrb.fr"
+                and isinstance(entry[2], str)
+            ):
+                try:
+                    inner = json.loads(entry[2])
+                    options.extend(parse_flights_from_dataset(inner))
+                except json.JSONDecodeError:
+                    continue
+    return options
+
+
+def fetch_flights_via_http(
+    session: requests.Session,
+    url: str,
+) -> list[FlightOption] | None:
+    """Camada 1 (rápida): busca HTML SSR do Google Voos e extrai o dataset JSON ds:1."""
+    resp = session.get(url, timeout=25)
+    resp.raise_for_status()
+    raw_html = resp.text
+    if "sgsync" in resp.url or "<title>Verifying...</title>" in raw_html:
+        return None
+    ds1 = extract_ds1_from_html(raw_html)
+    if not ds1:
+        return None
+    flights = parse_flights_from_dataset(ds1)
+    return flights if flights else None
 
 
 def extract_price_from_text(text: str) -> float | None:
-    matches = re.findall(r"(?:R\$|BRL)\s*([\d\.,]+)", text, flags=re.IGNORECASE)
+    unescaped = html_lib.unescape(text).replace("\xa0", " ")
+    matches = re.findall(r"(?:R\$|BRL)\s*([\d\.,]+)", unescaped, flags=re.IGNORECASE)
     prices = []
     for raw in matches:
         cleaned = re.sub(r"[.,]\d{2}$", "", raw.strip())
         digits = re.sub(r"[^\d]", "", cleaned)
         if digits:
             val = float(digits)
-            if 300 <= val <= 30000:
+            if 200 <= val <= 50000:
                 prices.append(val)
     return min(prices) if prices else None
 
 
 def extract_airline_from_text(text: str) -> str:
-    found = [name for name in KNOWN_AIRLINES if re.search(rf"\b{name}\b", text, re.IGNORECASE)]
+    found = []
+    for name in KNOWN_AIRLINES:
+        if re.search(rf"\b{re.escape(name)}\b", text, re.IGNORECASE):
+            norm = normalize_airline_name(name)
+            if norm not in found:
+                found.append(norm)
     return " / ".join(found) if found else "Companhia"
 
 
-def accept_consent_if_present(page):
-    for label in ["Aceitar tudo", "Accept all", "Rejeitar tudo", "Reject all"]:
+class PlaywrightFallbackFetcher:
+    """Camadas 2 e 3: Chromium headless stealth + interceptação RPC GetShoppingResults + DOM."""
+
+    def __init__(self):
+        self._pw_cm = None
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self.page = None
+
+    def start(self):
+        if self.page is not None:
+            return
+        from playwright.sync_api import sync_playwright
+
+        self._pw_cm = sync_playwright()
+        self._pw = self._pw_cm.start()
+        launch_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ]
         try:
-            btn = page.get_by_role("button", name=label).first
-            if btn.is_visible(timeout=1500):
-                btn.click()
-                page.wait_for_timeout(1500)
-                return
+            self._browser = self._pw.chromium.launch(headless=True, args=launch_args)
         except Exception:
-            pass
+            self._browser = self._pw.chromium.launch(channel="chrome", headless=True, args=launch_args)
+        self._context = self._browser.new_context(
+            locale="pt-BR",
+            timezone_id="America/Sao_Paulo",
+            viewport={"width": 1366, "height": 900},
+            user_agent=USER_AGENT,
+        )
+        self._context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+        self._context.add_cookies([
+            {
+                "name": "SOCS",
+                "value": GOOGLE_SOCS_COOKIE,
+                "domain": ".google.com",
+                "path": "/",
+            }
+        ])
+        self.page = self._context.new_page()
+
+    def close(self):
+        try:
+            if self._browser:
+                self._browser.close()
+        finally:
+            if self._pw:
+                self._pw.stop()
+            self._browser = None
+            self._context = None
+            self._pw = None
+            self._pw_cm = None
+            self.page = None
+
+    def _accept_consent_if_present(self):
+        for label in ["Aceitar tudo", "Accept all", "Rejeitar tudo", "Reject all"]:
+            try:
+                btn = self.page.get_by_role("button", name=label).first
+                if btn.is_visible(timeout=1200):
+                    btn.click()
+                    self.page.wait_for_timeout(1200)
+                    return
+            except Exception:
+                pass
+
+    def fetch(self, url: str) -> list[FlightOption]:
+        self.start()
+        page = self.page
+        rpc_flights: list[FlightOption] = []
+
+        def on_response(response):
+            if "GetShoppingResults" in response.url:
+                try:
+                    body = response.text()
+                    parsed = parse_flights_from_rpc_body(body)
+                    if parsed:
+                        rpc_flights.extend(parsed)
+                except Exception:
+                    pass
+
+        page.on("response", on_response)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            self._accept_consent_if_present()
+
+            # Aguarda eventual redirecionamento sgsync ("Verifying...") terminar
+            for _ in range(8):
+                title = page.title()
+                if "Verifying" not in title and "sgsync" not in page.url:
+                    break
+                page.wait_for_timeout(1500)
+
+            try:
+                page.wait_for_function(
+                    r"""() => {
+                        const t = (document.body ? document.body.innerText : '').replace(/\u00a0/g, ' ');
+                        const m = t.match(/(R\$|BRL)\s*[\d\.,]+/g);
+                        return m && m.length >= 2;
+                    }""",
+                    timeout=18000,
+                )
+            except Exception:
+                pass
+
+            page.wait_for_timeout(2000)
+
+            # 1) Tenta ds:1 direto do HTML carregado
+            html_content = page.content()
+            ds1 = extract_ds1_from_html(html_content)
+            if ds1:
+                flights = parse_flights_from_dataset(ds1)
+                if flights:
+                    return flights
+
+            # 2) Tenta respostas XHR interceptadas do GetShoppingResults
+            if rpc_flights:
+                return rpc_flights
+
+            # 3) Fallback de leitura dos cards renderizados no DOM
+            raw_cards = page.evaluate(r"""() => {
+                let items = Array.from(document.querySelectorAll('li.pIav2d'));
+                if (items.length === 0) {
+                    items = Array.from(document.querySelectorAll('li')).filter(li => {
+                        const text = (li.innerText || '').trim();
+                        return text.length > 20 && text.length < 600;
+                    });
+                }
+                const out = [];
+                for (const li of items) {
+                    const text = (li.innerText || '').replace(/\u00a0/g, ' ').trim();
+                    const aria = (li.getAttribute('aria-label') || '').replace(/\u00a0/g, ' ').trim();
+                    const combined = text + '\n' + aria;
+                    if (!/(R\$|BRL|reais)\s*[\d\.,]*/i.test(combined)) continue;
+                    if (!/(MAO|VCP|\d+\s*h|\d+\s*hr|parada|escalas|direto|stop|nonstop)/i.test(combined)) continue;
+                    out.push({ text, aria });
+                }
+                return out;
+            }""")
+
+            dom_options: list[FlightOption] = []
+            seen = set()
+            for card in raw_cards:
+                combined = f"{card['text']}\n{card['aria']}"
+                price = extract_price_from_text(card["text"]) or extract_price_from_text(card["aria"])
+                if not price:
+                    continue
+                sig = (price, card["text"][:45])
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                is_direct = bool(
+                    re.search(r"\b(sem escalas|voo direto|direto|nonstop)\b", combined, re.IGNORECASE)
+                ) and not bool(re.search(r"\b\d+\s*(parada|escala|stop)", combined, re.IGNORECASE))
+                dom_options.append(
+                    FlightOption(
+                        price=price,
+                        airline=extract_airline_from_text(combined),
+                        is_direct=is_direct,
+                        stops=0 if is_direct else 1,
+                    )
+                )
+
+            if not dom_options:
+                title = page.title()
+                snippet = (page.inner_text("body") or "")[:240].replace("\n", " ")
+                print(
+                    f"[DEBUG] Sem precos no Playwright | URL: {page.url[:95]} | "
+                    f"Titulo: {title} | Trecho: {snippet}"
+                )
+            return dom_options
+        finally:
+            page.remove_listener("response", on_response)
+
+
+def build_http_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Cache-Control": "no-cache",
+    })
+    session.cookies.set("SOCS", GOOGLE_SOCS_COOKIE, domain=".google.com", path="/")
+    return session
+
+
+def fetch_pair_quote(
+    session: requests.Session,
+    pw_fetcher: PlaywrightFallbackFetcher,
+    dep_date: str,
+    ret_date: str,
+) -> PairQuote | None:
+    url = build_google_flights_url(dep_date, ret_date, direct_only=False)
+    direct_url = build_google_flights_url(dep_date, ret_date, direct_only=True)
+
+    source = "http-ds1"
+    flights = None
+    try:
+        flights = fetch_flights_via_http(session, url)
+    except Exception as exc:
+        print(f"[WARN] HTTP SSR falhou em {dep_date}->{ret_date} ({exc}); tentando Playwright...")
+
+    if not flights:
+        source = "playwright"
+        flights = pw_fetcher.fetch(url)
+
+    if not flights:
+        return None
+
+    # Deduplica opções equivalentes preservando ordenação por preço
+    flights.sort(key=lambda f: (f.price, 0 if f.is_direct else 1))
+    min_opt = flights[0]
+    top5_prices = [f.price for f in flights[:5]]
+    avg_top5 = round(statistics.mean(top5_prices), 2)
+
+    # Garante preço exato de voo direto ida E volta (max_stops=0 nos dois trechos)
+    direct_opt: FlightOption | None = None
+    try:
+        time.sleep(random.uniform(0.5, 1.1))
+        strict_direct = fetch_flights_via_http(session, direct_url)
+        if strict_direct:
+            strict_direct.sort(key=lambda f: f.price)
+            direct_opt = strict_direct[0]
+    except Exception:
+        pass
+
+    # Fallback para voos sem escalas já presentes na listagem geral caso a busca estrita falhe
+    if direct_opt is None:
+        in_list_direct = [f for f in flights if f.is_direct]
+        if in_list_direct:
+            in_list_direct.sort(key=lambda f: f.price)
+            direct_opt = in_list_direct[0]
+
+    return PairQuote(
+        dep_date=dep_date,
+        ret_date=ret_date,
+        min_price=min_opt.price,
+        avg_top5_price=avg_top5,
+        best_airline=min_opt.airline,
+        min_direct_price=direct_opt.price if direct_opt else None,
+        direct_airline=direct_opt.airline if direct_opt else None,
+        url=url,
+        direct_url=direct_url,
+        source=source,
+    )
 
 
 def send_ntfy(
@@ -129,12 +588,20 @@ def send_ntfy(
     priority: str = "default",
     tags: str = "airplane",
     click_url: str | None = None,
+    dry_run: bool = False,
 ):
+    safe_title = sanitize_header_ascii(title)
+    if dry_run:
+        print(f"\n[DRY-RUN NTFY] Title: {safe_title} | Priority: {priority} | Click: {click_url}")
+        print(message)
+        print("-" * 60)
+        return
+
     if not NTFY_TOPIC:
         raise RuntimeError("Secret NTFY_TOPIC nao configurado no GitHub.")
     url = f"https://ntfy.sh/{NTFY_TOPIC}"
     headers = {
-        "Title": title,
+        "Title": safe_title,
         "Priority": priority,
         "Tags": tags,
     }
@@ -149,104 +616,27 @@ def send_ntfy(
     resp.raise_for_status()
 
 
-def fetch_pair_prices(page, dep_date: str, ret_date: str):
-    url = build_google_flights_url(dep_date, ret_date)
-    page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    accept_consent_if_present(page)
-
-    try:
-        page.wait_for_function(
-            r"""() => {
-                const t = document.body ? document.body.innerText : '';
-                const m = t.match(/(R\$|BRL)\s*[\d\.,]+/g);
-                return m && m.length >= 2;
-            }""",
-            timeout=20000,
-        )
-    except Exception:
-        pass
-
-    page.wait_for_timeout(3000)
-
-    raw_cards = page.evaluate(r"""() => {
-        let items = Array.from(document.querySelectorAll('li.pIav2d'));
-        if (items.length === 0) {
-            items = Array.from(document.querySelectorAll('li')).filter(li => {
-                const text = (li.innerText || '').trim();
-                return text.length > 20 && text.length < 600;
-            });
-        }
-        const results = [];
-        for (const li of items) {
-            const text = (li.innerText || '').trim();
-            const aria = (li.getAttribute('aria-label') || '').trim();
-            const combined = text + '\n' + aria;
-            if (!/(R\$|BRL)\s*[\d\.,]+/i.test(combined)) continue;
-            if (!/(MAO|VCP|\d+\s*h|\d+\s*hr|parada|direto|stop|nonstop)/i.test(combined)) continue;
-            results.push({ text, aria });
-        }
-        return results;
-    }""")
-
-    parsed = []
-    seen = set()
-    for card in raw_cards:
-        combined = f"{card['text']}\n{card['aria']}"
-        price = extract_price_from_text(card["text"]) or extract_price_from_text(card["aria"])
-        if not price:
-            continue
-        airline = extract_airline_from_text(combined)
-        sig = (price, card["text"][:40])
-        if sig in seen:
-            continue
-        seen.add(sig)
-        parsed.append((price, airline))
-
-    if not parsed:
-        aria_labels = page.evaluate(r"""() => {
-            return Array.from(document.querySelectorAll('[aria-label]'))
-                .map(el => el.getAttribute('aria-label') || '')
-                .filter(a => /(reais|R\$|BRL)/i.test(a) && /(ida e volta|round trip|voo|flight)/i.test(a));
-        }""")
-        for label in aria_labels:
-            m = re.search(r"(\d[\d\.,]*)\s*reais", label, flags=re.IGNORECASE)
-            price = None
-            if m:
-                digits = re.sub(r"[^\d]", "", re.sub(r"[.,]\d{2}$", "", m.group(1)))
-                if digits and 300 <= float(digits) <= 30000:
-                    price = float(digits)
-            if not price:
-                price = extract_price_from_text(label)
-            if price:
-                parsed.append((price, extract_airline_from_text(label)))
-
-    if not parsed:
-        title = page.title()
-        snippet = (page.inner_text("body") or "")[:250].replace("\n", " ")
-        print(f"[DEBUG] Sem precos em {dep_date}->{ret_date} | URL: {page.url[:90]} | Titulo: {title} | Trecho: {snippet}")
-        return None
-
-    parsed.sort(key=lambda x: x[0])
-    top_prices = [p for p, _ in parsed[:5]]
-    min_price, best_airline = parsed[0]
-    avg_price = round(statistics.mean(top_prices), 2)
-    return min_price, avg_price, best_airline, url
-
-
-def get_7d_baseline(conn, dep_date: str, ret_date: str) -> float | None:
+def get_7d_baseline(
+    conn: sqlite3.Connection,
+    dep_date: str,
+    ret_date: str,
+    column: str = "min_price",
+) -> float | None:
+    if column not in {"min_price", "min_direct_price"}:
+        raise ValueError("Coluna invalida para baseline.")
     since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     row = conn.execute(
-        """
-        SELECT AVG(min_price)
+        f"""
+        SELECT AVG({column})
         FROM price_history
-        WHERE dep_date = ? AND ret_date = ? AND checked_at >= ?
+        WHERE dep_date = ? AND ret_date = ? AND checked_at >= ? AND {column} IS NOT NULL
         """,
         (dep_date, ret_date, since),
     ).fetchone()
-    return row[0] if row and row[0] else None
+    return float(row[0]) if row and row[0] is not None else None
 
 
-def should_alert(conn, pair_key: str, current_price: float) -> bool:
+def should_alert(conn: sqlite3.Connection, pair_key: str, current_price: float) -> bool:
     row = conn.execute(
         "SELECT last_alert_at, last_alert_price FROM alerts_sent WHERE pair_key = ?",
         (pair_key,),
@@ -255,7 +645,9 @@ def should_alert(conn, pair_key: str, current_price: float) -> bool:
         return True
 
     last_time = datetime.fromisoformat(row[0])
-    last_price = row[1]
+    if last_time.tzinfo is None:
+        last_time = last_time.replace(tzinfo=timezone.utc)
+    last_price = float(row[1])
 
     if current_price <= (last_price - MIN_FURTHER_DROP_BRL):
         return True
@@ -264,93 +656,158 @@ def should_alert(conn, pair_key: str, current_price: float) -> bool:
     return False
 
 
-def run_check():
+def record_alert(conn: sqlite3.Connection, pair_key: str, now_iso: str, price: float):
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO alerts_sent
+        (pair_key, last_alert_at, last_alert_price)
+        VALUES (?, ?, ?)
+        """,
+        (pair_key, now_iso, price),
+    )
+    conn.commit()
+
+
+def run_check(dry_run: bool = False):
     now_iso = datetime.now(timezone.utc).isoformat()
-    with sqlite3.connect(DB_PATH) as conn, sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            locale="pt-BR",
-            timezone_id="America/Sao_Paulo",
-            viewport={"width": 1366, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
-        page = context.new_page()
-        try:
+    session = build_http_session()
+    pw_fetcher = PlaywrightFallbackFetcher()
+    collected = 0
+
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
             for dep in DEPARTURE_DATES:
                 for ret in RETURN_DATES:
+                    d_fmt = f"{dep[8:]}/{dep[5:7]}"
+                    r_fmt = f"{ret[8:]}/{ret[5:7]}"
                     try:
-                        result = fetch_pair_prices(page, dep, ret)
-                        if not result:
+                        quote = fetch_pair_quote(session, pw_fetcher, dep, ret)
+                        if not quote:
+                            print(f"[FALHA] Sem dados para {dep} -> {ret}")
                             continue
 
-                        min_price, avg_price, airline, url = result
-                        baseline_7d = get_7d_baseline(conn, dep, ret)
+                        collected += 1
+                        baseline_general = get_7d_baseline(conn, dep, ret, "min_price")
+                        baseline_direct = get_7d_baseline(conn, dep, ret, "min_direct_price")
 
                         conn.execute(
                             """
                             INSERT INTO price_history
-                            (checked_at, dep_date, ret_date, min_price, avg_price, best_airline)
-                            VALUES (?, ?, ?, ?, ?, ?)
+                            (checked_at, dep_date, ret_date, min_price, avg_price, best_airline,
+                             min_direct_price, direct_airline)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (now_iso, dep, ret, min_price, avg_price, airline),
+                            (
+                                now_iso,
+                                dep,
+                                ret,
+                                quote.min_price,
+                                quote.avg_top5_price,
+                                quote.best_airline,
+                                quote.min_direct_price,
+                                quote.direct_airline,
+                            ),
                         )
                         conn.commit()
-                        print(f"[OK] {dep} -> {ret}: min=R$ {min_price:.0f} avg=R$ {avg_price:.0f} ({airline})")
 
+                        direct_label = (
+                            f"{fmt_brl(quote.min_direct_price)} ({quote.direct_airline})"
+                            if quote.min_direct_price is not None
+                            else "N/D"
+                        )
+                        print(
+                            f"[OK:{quote.source}] {dep} -> {ret}: "
+                            f"min={fmt_brl(quote.min_price)} ({quote.best_airline}) | "
+                            f"direto={direct_label} | top5={fmt_brl(quote.avg_top5_price)}"
+                        )
+
+                        # 1) Avaliação de alerta de queda no menor preço geral
                         drop_pct = (
-                            ((baseline_7d - min_price) / baseline_7d) * 100
-                            if baseline_7d
+                            ((baseline_general - quote.min_price) / baseline_general) * 100.0
+                            if baseline_general
                             else 0.0
                         )
-                        is_drop = (min_price <= TARGET_PRICE_BRL) or (
-                            baseline_7d is not None and drop_pct >= DROP_THRESHOLD_PCT
+                        is_general_drop = (quote.min_price <= TARGET_PRICE_BRL) or (
+                            baseline_general is not None and drop_pct >= DROP_THRESHOLD_PCT
                         )
-
                         pair_key = f"{dep}_{ret}"
-                        if is_drop and should_alert(conn, pair_key, min_price):
+                        alerted_general = False
+
+                        if is_general_drop and should_alert(conn, pair_key, quote.min_price):
                             reason = (
-                                f"{drop_pct:.1f}% abaixo da média 7d (R$ {baseline_7d:.0f})"
-                                if baseline_7d and drop_pct >= DROP_THRESHOLD_PCT
-                                else f"abaixo do alvo de R$ {TARGET_PRICE_BRL:.0f}"
+                                f"{drop_pct:.1f}% abaixo da média 7d ({fmt_brl(baseline_general)})"
+                                if baseline_general and drop_pct >= DROP_THRESHOLD_PCT
+                                else f"abaixo do alvo de {fmt_brl(TARGET_PRICE_BRL)}"
                             )
                             msg = (
                                 f"Trecho: {ORIGIN} -> {DESTINATION}\n"
-                                f"Datas: {dep[8:]}/{dep[5:7]} a {ret[8:]}/{ret[5:7]}\n"
-                                f"Menor preço agora: R$ {min_price:,.0f} ({airline})\n"
-                                f"Média top 5 agora: R$ {avg_price:,.0f}\n"
+                                f"Datas: {d_fmt} a {r_fmt}\n"
+                                f"Menor preço agora: {fmt_brl(quote.min_price)} ({quote.best_airline})\n"
+                                f"Menor voo direto: {direct_label}\n"
+                                f"Média top 5 agora: {fmt_brl(quote.avg_top5_price)}\n"
                                 f"Motivo: {reason}\n"
-                                f"Link: {url}"
+                                f"Link: {quote.url}"
                             )
                             send_ntfy(
-                                title=f"QUEDA DE PRECO: R$ {min_price:,.0f} ({dep[8:]}/{dep[5:7]}->{ret[8:]}/{ret[5:7]})",
+                                title=f"QUEDA DE PRECO: {fmt_brl(quote.min_price)} ({d_fmt}->{r_fmt})",
                                 message=msg,
                                 priority="urgent",
                                 tags="rotating_light,airplane",
-                                click_url=url,
+                                click_url=quote.url,
+                                dry_run=dry_run,
                             )
-                            conn.execute(
-                                """
-                                INSERT OR REPLACE INTO alerts_sent
-                                (pair_key, last_alert_at, last_alert_price)
-                                VALUES (?, ?, ?)
-                                """,
-                                (pair_key, now_iso, min_price),
+                            if not dry_run:
+                                record_alert(conn, pair_key, now_iso, quote.min_price)
+                            alerted_general = True
+
+                        # 2) Avaliação opcional de queda expressiva em voo direto (Azul)
+                        if not alerted_general and quote.min_direct_price is not None:
+                            direct_drop_pct = (
+                                ((baseline_direct - quote.min_direct_price) / baseline_direct) * 100.0
+                                if baseline_direct
+                                else 0.0
                             )
-                            conn.commit()
+                            is_direct_drop = (quote.min_direct_price <= TARGET_DIRECT_PRICE_BRL) or (
+                                baseline_direct is not None and direct_drop_pct >= DROP_THRESHOLD_PCT
+                            )
+                            direct_key = f"{dep}_{ret}_direct"
+                            if is_direct_drop and should_alert(conn, direct_key, quote.min_direct_price):
+                                reason = (
+                                    f"{direct_drop_pct:.1f}% abaixo da média 7d do direto ({fmt_brl(baseline_direct)})"
+                                    if baseline_direct and direct_drop_pct >= DROP_THRESHOLD_PCT
+                                    else f"abaixo do alvo de voo direto ({fmt_brl(TARGET_DIRECT_PRICE_BRL)})"
+                                )
+                                msg = (
+                                    f"Trecho DIRETO: {ORIGIN} -> {DESTINATION}\n"
+                                    f"Datas: {d_fmt} a {r_fmt}\n"
+                                    f"Menor direto agora: {fmt_brl(quote.min_direct_price)} ({quote.direct_airline})\n"
+                                    f"Menor geral (c/ escala): {fmt_brl(quote.min_price)} ({quote.best_airline})\n"
+                                    f"Motivo: {reason}\n"
+                                    f"Link direto: {quote.direct_url}"
+                                )
+                                send_ntfy(
+                                    title=f"VOO DIRETO EM QUEDA: {fmt_brl(quote.min_direct_price)} ({d_fmt}->{r_fmt})",
+                                    message=msg,
+                                    priority="urgent",
+                                    tags="rotating_light,airplane",
+                                    click_url=quote.direct_url,
+                                    dry_run=dry_run,
+                                )
+                                if not dry_run:
+                                    record_alert(conn, direct_key, now_iso, quote.min_direct_price)
 
-                    except Exception as e:
-                        print(f"[ERRO] {dep} -> {ret}: {e}")
+                    except Exception as exc:
+                        print(f"[ERRO] {dep} -> {ret}: {exc}")
 
-                    time.sleep(random.uniform(2.0, 4.0))
-        finally:
-            browser.close()
+                    time.sleep(random.uniform(1.0, 2.2))
+    finally:
+        pw_fetcher.close()
+        session.close()
+
+    print(f"[RESUMO CHECK] Combinações coletadas com sucesso: {collected}/6")
 
 
-def run_daily_summary():
+def run_daily_summary(dry_run: bool = False):
     since = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
@@ -358,7 +815,8 @@ def run_daily_summary():
             SELECT dep_date, ret_date,
                    ROUND(AVG(min_price), 0) AS avg_min_24h,
                    ROUND(AVG(avg_price), 0) AS avg_top5_24h,
-                   MIN(min_price) AS lowest_24h
+                   MIN(min_price) AS lowest_24h,
+                   MIN(min_direct_price) AS lowest_direct_24h
             FROM price_history
             WHERE checked_at >= ?
             GROUP BY dep_date, ret_date
@@ -372,15 +830,18 @@ def run_daily_summary():
             "Resumo Diario MAO -> VCP",
             "Nenhum dado coletado nas últimas 24h. Verifique a aba Actions no GitHub.",
             priority="low",
+            dry_run=dry_run,
         )
         return
 
     lines = ["Resumo das últimas 24h (MAO -> VCP):\n"]
-    for dep, ret, avg_min, avg_top5, lowest in rows:
+    for dep, ret, avg_min, avg_top5, lowest, lowest_direct in rows:
         d_fmt = f"{dep[8:]}/{dep[5:7]}"
         r_fmt = f"{ret[8:]}/{ret[5:7]}"
+        direct_part = f" | direto {fmt_brl(lowest_direct)}" if lowest_direct is not None else ""
         lines.append(
-            f"• {d_fmt} -> {r_fmt}: menor R$ {lowest:,.0f} | média mín. R$ {avg_min:,.0f} | média top 5 R$ {avg_top5:,.0f}"
+            f"• {d_fmt}->{r_fmt}: mín {fmt_brl(lowest)}{direct_part} | "
+            f"méd. mín {fmt_brl(avg_min)} | top 5 {fmt_brl(avg_top5)}"
         )
 
     best_dep, best_ret = rows[0][0], rows[0][1]
@@ -390,17 +851,19 @@ def run_daily_summary():
         priority="default",
         tags="bar_chart,airplane",
         click_url=build_google_flights_url(best_dep, best_ret),
+        dry_run=dry_run,
     )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--daily", action="store_true")
+    parser.add_argument("--check", action="store_true", help="Coleta preços e avalia alertas de queda")
+    parser.add_argument("--daily", action="store_true", help="Envia resumo consolidado das últimas 24h")
+    parser.add_argument("--dry-run", action="store_true", help="Imprime notificações no console sem enviar ao ntfy.sh")
     args = parser.parse_args()
 
     init_db()
     if args.check:
-        run_check()
+        run_check(dry_run=args.dry_run)
     if args.daily:
-        run_daily_summary()
+        run_daily_summary(dry_run=args.dry_run)

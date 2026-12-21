@@ -34,11 +34,22 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          
+
+      - name: Cache do navegador Playwright
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-v1
+
       - name: Instalar bibliotecas e navegador
         run: |
           pip install playwright requests
-          playwright install --with-deps chromium
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install --with-deps chromium
+          else
+            playwright install-deps chromium
+          fi
 
       - name: Rodar rastreador
         env:
@@ -65,7 +76,7 @@ jobs:
           if [ -f voos_mao_vcp.db ]; then
             git add voos_mao_vcp.db
             if ! git diff --staged --quiet; then
-              git commit -m "Atualiza historico de precos"
+              git commit -m "Atualiza historico de precos [skip ci]"
               git pull --rebase
               git push
             fi
