@@ -36,7 +36,7 @@ jobs:
           python-version: '3.11'
 
       - name: Instalar bibliotecas
-        run: pip install fast-flights requests
+        run: pip install fast-flights requests typing-extensions
 
       - name: Rodar rastreador
         env:
