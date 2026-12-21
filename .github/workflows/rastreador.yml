@@ -54,19 +54,20 @@ jobs:
       - name: Rodar rastreador
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PLAYWRIGHT_HEADED: '1'
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${{ inputs.modo }}" = "check_e_resumo" ]; then
-              python tracker_voos.py --check --daily
+              xvfb-run --auto-servernum python tracker_voos.py --check --daily
             elif [ "${{ inputs.modo }}" = "check" ]; then
-              python tracker_voos.py --check
+              xvfb-run --auto-servernum python tracker_voos.py --check
             else
               python tracker_voos.py --daily
             fi
           elif [ "${{ github.event.schedule }}" = "0 12 * * *" ]; then
             python tracker_voos.py --daily
           else
-            python tracker_voos.py --check
+            xvfb-run --auto-servernum python tracker_voos.py --check
           fi
 
       - name: Salvar histórico de preços no repositório

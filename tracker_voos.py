@@ -32,9 +32,9 @@ DB_PATH = "voos_mao_vcp.db"
 KNOWN_AIRLINES = ["Azul", "LATAM", "GOL", "Gol", "Avianca", "Copa", "COPA", "Voepass"]
 
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "Mozilla/5.0 (X11; Linux x86_64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/145.0.0.0 Safari/537.36"
 )
 # Cookie SOCS padrão de consentimento do Google para evitar redirecionamento em runners EUA/UE
 GOOGLE_SOCS_COOKIE = "CAESHAgBEhJnd3NfMjAyMzEwMTUtMF9SQzIaAnB0IAEaBgiA_LWoBg"
@@ -149,8 +149,12 @@ def build_google_flights_url(
     dep_date: str,
     ret_date: str,
     direct_only: bool = False,
+    for_browser_click: bool = True,
 ) -> str:
     max_stops = 0 if direct_only else None
+    # Bytes idênticos aos gerados pela UI oficial do Google Voos:
+    # field 16 = { field 1 = -1 (int64 varint de 10 bytes) }, field 19 = 1 (ida e volta)
+    field16_default = b"\x82\x01\x0b\x08\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01"
     payload = (
         _field_varint(1, 28)
         + _field_varint(2, 2)
@@ -158,11 +162,13 @@ def build_google_flights_url(
         + _field_bytes(3, _encode_leg(ret_date, DESTINATION, ORIGIN, max_stops=max_stops))
         + _field_varint(8, 1)            # 1 passageiro adulto
         + _field_varint(9, 1)            # Classe econômica
-        + _field_bytes(10, b"BRL")       # Moeda BRL no Protobuf
-        + _field_varint(19, 1)           # field 19 = 1 -> Ida e volta (ROUND_TRIP)
+        + _field_varint(14, 1)           # Flag padrão da UI
+        + field16_default
+        + _field_varint(19, 1)           # Ida e volta (ROUND_TRIP)
     )
     tfs = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
-    return f"https://www.google.com/travel/flights?tfs={tfs}&curr=BRL&hl=pt-BR&gl=BR"
+    path = "/travel/flights/search" if for_browser_click else "/travel/flights"
+    return f"https://www.google.com{path}?tfs={tfs}&curr=BRL&hl=pt-BR&gl=BR"
 
 
 def normalize_airline_name(name: str) -> str:
@@ -332,19 +338,23 @@ def extract_airline_from_text(text: str) -> str:
 
 
 class PlaywrightFallbackFetcher:
-    """Camadas 2 e 3: Chromium headless stealth + interceptação RPC GetShoppingResults + DOM."""
+    """Camadas 2 e 3: Chromium nativo (headed via Xvfb no CI) + /search?tfs=... + fallback UI."""
 
     def __init__(self):
         self._pw_cm = None
         self._pw = None
         self._browser = None
         self._context = None
+        self._native_ua = None
         self.page = None
 
     def start(self):
         if self.page is not None:
             return
         from playwright.sync_api import sync_playwright
+
+        use_headed = os.environ.get("PLAYWRIGHT_HEADED", "").strip() == "1"
+        headless = not use_headed
 
         self._pw_cm = sync_playwright()
         self._pw = self._pw_cm.start()
@@ -354,17 +364,30 @@ class PlaywrightFallbackFetcher:
             "--disable-dev-shm-usage",
         ]
         try:
-            self._browser = self._pw.chromium.launch(headless=True, args=launch_args)
+            self._browser = self._pw.chromium.launch(headless=headless, args=launch_args)
         except Exception:
-            self._browser = self._pw.chromium.launch(channel="chrome", headless=True, args=launch_args)
+            self._browser = self._pw.chromium.launch(channel="chrome", headless=headless, args=launch_args)
+
+        # Usa exatamente a versão/OS real do Chromium instalado para não acionar BotGuard
+        probe_page = self._browser.new_page()
+        self._native_ua = probe_page.evaluate("() => navigator.userAgent").replace(
+            "HeadlessChrome/", "Chrome/"
+        )
+        probe_page.close()
+
+        self._reset_context()
+
+    def _reset_context(self):
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
         self._context = self._browser.new_context(
             locale="pt-BR",
             timezone_id="America/Sao_Paulo",
             viewport={"width": 1366, "height": 900},
-            user_agent=USER_AGENT,
-        )
-        self._context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            user_agent=self._native_ua,
         )
         self._context.add_cookies([
             {
@@ -378,6 +401,8 @@ class PlaywrightFallbackFetcher:
 
     def close(self):
         try:
+            if self._context:
+                self._context.close()
             if self._browser:
                 self._browser.close()
         finally:
@@ -400,113 +425,192 @@ class PlaywrightFallbackFetcher:
             except Exception:
                 pass
 
-    def fetch(self, url: str) -> list[FlightOption]:
-        self.start()
+    def _select_airport(self, field_selector: str, iata_code: str):
         page = self.page
-        rpc_flights: list[FlightOption] = []
+        box = page.locator(field_selector).first
+        box.click(timeout=10000)
+        page.wait_for_timeout(350)
+        # Limpa qualquer cidade pré-preenchida por GeoIP (comum em runners nos EUA)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.wait_for_timeout(150)
+        page.keyboard.type(iata_code, delay=65)
+        page.wait_for_timeout(900)
+        option = page.locator(f'[role="option"]:has-text("{iata_code}")').first
+        option.click(timeout=8000)
+        page.wait_for_timeout(350)
 
-        def on_response(response):
-            if "GetShoppingResults" in response.url:
-                try:
-                    body = response.text()
-                    parsed = parse_flights_from_rpc_body(body)
-                    if parsed:
-                        rpc_flights.extend(parsed)
-                except Exception:
-                    pass
+    def _select_dates_in_calendar(self, dep_date: str, ret_date: str):
+        page = self.page
+        dep_input = page.locator(
+            'input[aria-label*="Partida"]:visible, '
+            'input[placeholder*="Partida"]:visible, '
+            'input[aria-label*="Departure"]:visible'
+        ).first
+        dep_input.click(timeout=10000)
+        page.wait_for_timeout(550)
 
-        page.on("response", on_response)
-        try:
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            self._accept_consent_if_present()
-
-            # Aguarda eventual redirecionamento sgsync ("Verifying...") terminar
-            for _ in range(8):
-                title = page.title()
-                if "Verifying" not in title and "sgsync" not in page.url:
-                    break
-                page.wait_for_timeout(1500)
-
+        # Se houver botão Redefinir/Reset visível no diálogo, limpa datas anteriores
+        reset_btn = page.locator(
+            'button:has-text("Redefinir"):visible, button:has-text("Reset"):visible'
+        ).first
+        if reset_btn.count() > 0:
             try:
-                page.wait_for_function(
-                    r"""() => {
-                        const t = (document.body ? document.body.innerText : '').replace(/\u00a0/g, ' ');
-                        const m = t.match(/(R\$|BRL)\s*[\d\.,]+/g);
-                        return m && m.length >= 2;
-                    }""",
-                    timeout=18000,
-                )
+                reset_btn.click(timeout=1500)
+                page.wait_for_timeout(250)
             except Exception:
                 pass
 
-            page.wait_for_timeout(2000)
+        for target_iso in (dep_date, ret_date):
+            for _ in range(18):
+                cell = page.locator(f'[data-iso="{target_iso}"]:visible')
+                if cell.count() > 0:
+                    break
+                next_btn = page.locator(
+                    'button[aria-label*="Próximo"]:visible, '
+                    'button[aria-label*="Next"]:visible, '
+                    'button[jsname="KpyLEe"]:visible'
+                ).first
+                next_btn.click(timeout=5000)
+                page.wait_for_timeout(250)
 
-            # 1) Tenta ds:1 direto do HTML carregado
-            html_content = page.content()
-            ds1 = extract_ds1_from_html(html_content)
-            if ds1:
-                flights = parse_flights_from_dataset(ds1)
-                if flights:
-                    return flights
+            page.locator(f'[data-iso="{target_iso}"]:visible').first.click(timeout=8000)
+            page.wait_for_timeout(300)
 
-            # 2) Tenta respostas XHR interceptadas do GetShoppingResults
-            if rpc_flights:
-                return rpc_flights
+        done_btn = page.locator(
+            'button:has-text("Concluído"):visible, button:has-text("Done"):visible'
+        ).first
+        if done_btn.count() > 0:
+            done_btn.click(timeout=5000)
+            page.wait_for_timeout(350)
 
-            # 3) Fallback de leitura dos cards renderizados no DOM
-            raw_cards = page.evaluate(r"""() => {
-                let items = Array.from(document.querySelectorAll('li.pIav2d'));
-                if (items.length === 0) {
-                    items = Array.from(document.querySelectorAll('li')).filter(li => {
-                        const text = (li.innerText || '').trim();
-                        return text.length > 20 && text.length < 600;
-                    });
-                }
-                const out = [];
-                for (const li of items) {
-                    const text = (li.innerText || '').replace(/\u00a0/g, ' ').trim();
-                    const aria = (li.getAttribute('aria-label') || '').replace(/\u00a0/g, ' ').trim();
-                    const combined = text + '\n' + aria;
-                    if (!/(R\$|BRL|reais)\s*[\d\.,]*/i.test(combined)) continue;
-                    if (!/(MAO|VCP|\d+\s*h|\d+\s*hr|parada|escalas|direto|stop|nonstop)/i.test(combined)) continue;
-                    out.push({ text, aria });
-                }
-                return out;
-            }""")
+    def _extract_dom_cards(self) -> list[FlightOption]:
+        raw_cards = self.page.evaluate(r"""() => {
+            let items = Array.from(document.querySelectorAll('li.pIav2d'));
+            if (items.length === 0) {
+                items = Array.from(document.querySelectorAll('li')).filter(li => {
+                    const text = (li.innerText || '').trim();
+                    return text.length > 20 && text.length < 600;
+                });
+            }
+            const out = [];
+            for (const li of items) {
+                const text = (li.innerText || '').replace(/\u00a0/g, ' ').trim();
+                const aria = (li.getAttribute('aria-label') || '').replace(/\u00a0/g, ' ').trim();
+                const combined = text + '\n' + aria;
+                if (!/(R\$|BRL|reais)\s*[\d\.,]*/i.test(combined)) continue;
+                if (!/(MAO|VCP|\d+\s*h|\d+\s*hr|parada|escalas|direto|stop|nonstop)/i.test(combined)) continue;
+                out.push({ text, aria });
+            }
+            return out;
+        }""")
 
-            dom_options: list[FlightOption] = []
-            seen = set()
-            for card in raw_cards:
-                combined = f"{card['text']}\n{card['aria']}"
-                price = extract_price_from_text(card["text"]) or extract_price_from_text(card["aria"])
-                if not price:
-                    continue
-                sig = (price, card["text"][:45])
-                if sig in seen:
-                    continue
-                seen.add(sig)
-                is_direct = bool(
-                    re.search(r"\b(sem escalas|voo direto|direto|nonstop)\b", combined, re.IGNORECASE)
-                ) and not bool(re.search(r"\b\d+\s*(parada|escala|stop)", combined, re.IGNORECASE))
-                dom_options.append(
-                    FlightOption(
-                        price=price,
-                        airline=extract_airline_from_text(combined),
-                        is_direct=is_direct,
-                        stops=0 if is_direct else 1,
-                    )
+        dom_options: list[FlightOption] = []
+        seen = set()
+        for card in raw_cards:
+            combined = f"{card['text']}\n{card['aria']}"
+            price = extract_price_from_text(card["text"]) or extract_price_from_text(card["aria"])
+            if not price:
+                continue
+            sig = (price, card["text"][:45])
+            if sig in seen:
+                continue
+            seen.add(sig)
+            is_direct = bool(
+                re.search(r"\b(sem escalas|voo direto|direto|nonstop)\b", combined, re.IGNORECASE)
+            ) and not bool(re.search(r"\b\d+\s*(parada|escala|stop)", combined, re.IGNORECASE))
+            dom_options.append(
+                FlightOption(
+                    price=price,
+                    airline=extract_airline_from_text(combined),
+                    is_direct=is_direct,
+                    stops=0 if is_direct else 1,
                 )
+            )
+        return dom_options
 
-            if not dom_options:
-                title = page.title()
-                snippet = (page.inner_text("body") or "")[:240].replace("\n", " ")
-                print(
-                    f"[DEBUG] Sem precos no Playwright | URL: {page.url[:95]} | "
-                    f"Titulo: {title} | Trecho: {snippet}"
-                )
+    def fetch_search_or_interactive(self, dep_date: str, ret_date: str) -> list[FlightOption]:
+        """Tenta primeiro a URL oficial /travel/flights/search?tfs=... e, se cair na home vazia, preenche a UI."""
+        self.start()
+        page = self.page
+        search_url = build_google_flights_url(
+            dep_date, ret_date, direct_only=False, for_browser_click=True
+        )
+
+        page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
+        self._accept_consent_if_present()
+
+        # Aguarda eventual redirecionamento sgsync ("Verifying...") terminar
+        for _ in range(10):
+            title = page.title()
+            if "Verifying" not in title and "sgsync" not in page.url:
+                break
+            page.wait_for_timeout(1200)
+
+        try:
+            page.wait_for_selector("li.pIav2d", timeout=16000)
+            page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+        ds1 = extract_ds1_from_html(page.content())
+        if ds1:
+            flights = parse_flights_from_dataset(ds1)
+            if flights:
+                return flights
+
+        dom_options = self._extract_dom_cards()
+        if dom_options:
             return dom_options
-        finally:
-            page.remove_listener("response", on_response)
+
+        # Fallback final: contexto limpo preenchendo o formulário interativo na home
+        print(f"[INFO] /search?tfs sem cards em {dep_date}->{ret_date}; tentando busca via formulário...")
+        self._reset_context()
+        page = self.page
+        home_url = "https://www.google.com/travel/flights?curr=BRL&hl=pt-BR&gl=BR"
+        page.goto(home_url, wait_until="domcontentloaded", timeout=45000)
+        self._accept_consent_if_present()
+        page.wait_for_timeout(1500)
+
+        self._select_airport(
+            'input[aria-label*="De onde"], input[placeholder*="De onde"], input[aria-label*="Where from"]',
+            ORIGIN,
+        )
+        self._select_airport(
+            'input[aria-label*="Para onde"], input[placeholder*="Para onde"], input[aria-label*="Where to"]',
+            DESTINATION,
+        )
+        self._select_dates_in_calendar(dep_date, ret_date)
+
+        search_btn = page.locator(
+            'button[aria-label*="Pesquisar"]:visible, '
+            'button:has-text("Pesquisar"):visible, '
+            'button[aria-label*="Search"]:visible, '
+            'button:has-text("Search"):visible'
+        ).first
+        search_btn.click(timeout=10000)
+
+        try:
+            page.wait_for_selector("li.pIav2d", timeout=18000)
+            page.wait_for_timeout(1200)
+        except Exception:
+            pass
+
+        ds1 = extract_ds1_from_html(page.content())
+        if ds1:
+            flights = parse_flights_from_dataset(ds1)
+            if flights:
+                return flights
+
+        dom_options = self._extract_dom_cards()
+        if not dom_options:
+            title = page.title()
+            snippet = (page.inner_text("body") or "")[:240].replace("\n", " ")
+            print(
+                f"[DEBUG] Sem precos no Playwright | URL: {page.url[:95]} | "
+                f"Titulo: {title} | Trecho: {snippet}"
+            )
+        return dom_options
 
 
 def build_http_session() -> requests.Session:
@@ -527,41 +631,44 @@ def fetch_pair_quote(
     dep_date: str,
     ret_date: str,
 ) -> PairQuote | None:
-    url = build_google_flights_url(dep_date, ret_date, direct_only=False)
-    direct_url = build_google_flights_url(dep_date, ret_date, direct_only=True)
+    click_url = build_google_flights_url(dep_date, ret_date, direct_only=False, for_browser_click=True)
+    direct_click_url = build_google_flights_url(dep_date, ret_date, direct_only=True, for_browser_click=True)
+    http_url = build_google_flights_url(dep_date, ret_date, direct_only=False, for_browser_click=False)
+    http_direct_url = build_google_flights_url(dep_date, ret_date, direct_only=True, for_browser_click=False)
 
     source = "http-ds1"
     flights = None
-    try:
-        flights = fetch_flights_via_http(session, url)
-    except Exception as exc:
-        print(f"[WARN] HTTP SSR falhou em {dep_date}->{ret_date} ({exc}); tentando Playwright...")
+    # Se o primeiro par já precisou do Playwright (ex.: IP de datacenter do GitHub Actions),
+    # pula tentativas HTTP SSR repetidas nos próximos pares para economizar tempo.
+    if pw_fetcher.page is None:
+        try:
+            flights = fetch_flights_via_http(session, http_url)
+        except Exception as exc:
+            print(f"[WARN] HTTP SSR falhou em {dep_date}->{ret_date} ({exc}); usando Playwright...")
 
     if not flights:
         source = "playwright"
-        flights = pw_fetcher.fetch(url)
+        flights = pw_fetcher.fetch_search_or_interactive(dep_date, ret_date)
 
     if not flights:
         return None
 
-    # Deduplica opções equivalentes preservando ordenação por preço
     flights.sort(key=lambda f: (f.price, 0 if f.is_direct else 1))
     min_opt = flights[0]
     top5_prices = [f.price for f in flights[:5]]
     avg_top5 = round(statistics.mean(top5_prices), 2)
 
-    # Garante preço exato de voo direto ida E volta (max_stops=0 nos dois trechos)
     direct_opt: FlightOption | None = None
-    try:
-        time.sleep(random.uniform(0.5, 1.1))
-        strict_direct = fetch_flights_via_http(session, direct_url)
-        if strict_direct:
-            strict_direct.sort(key=lambda f: f.price)
-            direct_opt = strict_direct[0]
-    except Exception:
-        pass
+    if source == "http-ds1":
+        try:
+            time.sleep(random.uniform(0.5, 1.0))
+            strict_direct = fetch_flights_via_http(session, http_direct_url)
+            if strict_direct:
+                strict_direct.sort(key=lambda f: f.price)
+                direct_opt = strict_direct[0]
+        except Exception:
+            pass
 
-    # Fallback para voos sem escalas já presentes na listagem geral caso a busca estrita falhe
     if direct_opt is None:
         in_list_direct = [f for f in flights if f.is_direct]
         if in_list_direct:
@@ -576,8 +683,8 @@ def fetch_pair_quote(
         best_airline=min_opt.airline,
         min_direct_price=direct_opt.price if direct_opt else None,
         direct_airline=direct_opt.airline if direct_opt else None,
-        url=url,
-        direct_url=direct_url,
+        url=click_url,
+        direct_url=direct_click_url,
         source=source,
     )
 
